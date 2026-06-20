@@ -479,7 +479,7 @@ def fetch_scout_data(client: RetryingRequests, api_base: str, league: str) -> di
     endpoints = {
         "exchange_snapshot": f"{api_base}/poe2/Leagues/{league}/ExchangeSnapshot",
         "reference_currencies": f"{api_base}/poe2/Leagues/{league}/ReferenceCurrencies",
-        "snapshot_pairs": f"{api_base}/poe2/Leagues/{league}/SnapshotPairs",
+        "item_categories": f"{api_base}/poe2/Leagues/{league}/Items/Categories",
     }
     results: dict[str, Any] = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -492,11 +492,90 @@ def fetch_scout_data(client: RetryingRequests, api_base: str, league: str) -> di
     return results
 
 
+def get_response_value(data: dict[str, Any], pascal_name: str, default: Any) -> Any:
+    camel_name = pascal_name[:1].lower() + pascal_name[1:]
+    return data.get(pascal_name, data.get(camel_name, default))
+
+
+def fetch_item_categories(
+    client: RetryingRequests, api_base: str, league: str
+) -> dict[str, Any]:
+    return client.get_json(f"{api_base}/poe2/Leagues/{league}/Items/Categories")
+
+
+def get_currency_categories(categories: dict[str, Any]) -> list[dict[str, Any]]:
+    return get_response_value(categories, "CurrencyCategories", []) or []
+
+
+def get_unique_categories(categories: dict[str, Any]) -> list[dict[str, Any]]:
+    return get_response_value(categories, "UniqueCategories", []) or []
+
+
 def fetch_unique_categories(
     client: RetryingRequests, api_base: str, league: str
 ) -> list[dict[str, Any]]:
-    data = client.get_json(f"{api_base}/poe2/Leagues/{league}/Items/Categories")
-    return data.get("UniqueCategories") or []
+    return get_unique_categories(fetch_item_categories(client, api_base, league))
+
+
+def fetch_currency_category_items(
+    client: RetryingRequests,
+    api_base: str,
+    league: str,
+    category: str,
+    per_page: int = 100,
+) -> list[dict[str, Any]]:
+    page = 1
+    pages = 1
+    items: list[dict[str, Any]] = []
+    while page <= pages:
+        query = urllib.parse.urlencode(
+            {
+                "Category": category,
+                "ReferenceCurrency": "exalted",
+                "Page": page,
+                "PerPage": per_page,
+                "DataPoints": 7,
+                "FrequencyHours": 24,
+            }
+        )
+        data = client.get_json(
+            f"{api_base}/poe2/Leagues/{league}/Currencies/ByCategory?{query}"
+        )
+        items.extend(get_response_value(data, "Items", []) or [])
+        pages = int(get_response_value(data, "Pages", 1) or 1)
+        page += 1
+    return items
+
+
+def fetch_currency_items(
+    client: RetryingRequests,
+    api_base: str,
+    league: str,
+    max_workers: int,
+    categories_data: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    categories = [
+        category
+        for category in get_currency_categories(
+            categories_data or fetch_item_categories(client, api_base, league)
+        )
+        if category.get("ApiId")
+    ]
+    all_items: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
+        future_to_category = {
+            pool.submit(
+                fetch_currency_category_items,
+                client,
+                api_base,
+                league,
+                category["ApiId"],
+            ): category
+            for category in categories
+        }
+        for future in as_completed(future_to_category):
+            all_items.extend(future.result())
+    return categories, all_items
 
 
 def fetch_unique_category_items(
@@ -527,10 +606,13 @@ def fetch_unique_items(
     api_base: str,
     league: str,
     max_workers: int,
+    categories_data: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     categories = [
         category
-        for category in fetch_unique_categories(client, api_base, league)
+        for category in get_unique_categories(
+            categories_data or fetch_item_categories(client, api_base, league)
+        )
         if category.get("ApiId") in DEFAULT_UNIQUE_CATEGORIES
     ]
     all_items: list[dict[str, Any]] = []
@@ -558,33 +640,27 @@ def to_decimal(value: Any, default: Decimal = Decimal("0")) -> Decimal:
         return default
 
 
-def collect_price_observations(snapshot_pairs: list[dict[str, Any]]) -> dict[str, list[PriceObservation]]:
+def collect_currency_observations(
+    currency_items: list[dict[str, Any]]
+) -> dict[str, list[PriceObservation]]:
     by_api_id: dict[str, list[PriceObservation]] = {}
-    for pair in snapshot_pairs:
-        c1 = pair["CurrencyOne"]
-        c2 = pair["CurrencyTwo"]
-        pair_name = f"{c1['Text']} / {c2['Text']}"
-        for currency_key, data_key in [
-            ("CurrencyOne", "CurrencyOneData"),
-            ("CurrencyTwo", "CurrencyTwoData"),
-        ]:
-            currency = pair[currency_key]
-            side_data = pair[data_key]
-            price = to_decimal(side_data.get("RelativePrice"))
-            if price <= 0:
-                continue
-            value_traded = to_decimal(side_data.get("ValueTraded"))
-            api_id = currency["ApiId"]
-            by_api_id.setdefault(api_id, []).append(
-                PriceObservation(
-                    api_id=api_id,
-                    en_name=currency["Text"],
-                    category=currency.get("CategoryApiId") or "",
-                    price_exalted=price,
-                    value_traded=value_traded,
-                    source_pair=pair_name,
-                )
+    for item in currency_items:
+        api_id = item.get("ApiId")
+        name = (item.get("Text") or item.get("Name") or "").strip()
+        price = to_decimal(item.get("CurrentPrice"))
+        if not api_id or not name or price <= 0:
+            continue
+        category = item.get("CategoryApiId") or ""
+        by_api_id.setdefault(api_id, []).append(
+            PriceObservation(
+                api_id=api_id,
+                en_name=name,
+                category=category,
+                price_exalted=price,
+                value_traded=to_decimal(item.get("CurrentQuantity")),
+                source_pair=f"Currency/{category}",
             )
+        )
     return by_api_id
 
 
@@ -855,12 +931,21 @@ def main(argv: list[str]) -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     scout = fetch_scout_data(client, args.api_base.rstrip("/"), args.league)
+    currency_categories, currency_items = fetch_currency_items(
+        client,
+        args.api_base.rstrip("/"),
+        args.league,
+        max_workers=max(1, args.max_workers),
+        categories_data=scout.get("item_categories") or {},
+    )
+    scout["currency_categories"] = currency_categories
+    scout["currency_items"] = currency_items
     (args.out_dir / "poe2scout_raw.json").write_text(
         json.dumps(scout, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
     base_pairs = load_base_item_pairs(args.en_baseitems, args.tc_baseitems)
-    observations = collect_price_observations(scout["snapshot_pairs"])
+    observations = collect_currency_observations(currency_items)
     best = choose_best_prices(observations, scout["reference_currencies"])
     unique_categories: list[dict[str, Any]] = []
     unique_items: list[dict[str, Any]] = []
@@ -870,6 +955,7 @@ def main(argv: list[str]) -> int:
             args.api_base.rstrip("/"),
             args.league,
             max_workers=max(1, args.max_workers),
+            categories_data=scout.get("item_categories") or {},
         )
         add_unique_observations(best, unique_items)
     divine_exalted = divine_price_exalted(best)
@@ -929,6 +1015,8 @@ def main(argv: list[str]) -> int:
         "snapshot_epoch": scout["exchange_snapshot"].get("Epoch"),
         "base_currency": scout["exchange_snapshot"].get("BaseCurrencyText"),
         "price_items": len(best),
+        "currency_categories": len(currency_categories),
+        "currency_items": len(currency_items),
         "unique_categories": len(unique_categories),
         "unique_items": len(unique_items),
         "unique_words_available": len(unique_names),
